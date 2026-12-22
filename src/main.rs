@@ -1,14 +1,12 @@
 mod admin;
 mod auth;
 mod config;
-mod engines;
-mod error;
 mod http;
 mod jobs;
-mod level;
 mod settings;
-mod storage;
 mod theme;
+
+use minifold::{engines, error, level, storage};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

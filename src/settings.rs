@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use minifold::engines::HwAccel;
+
 const HEADER: &str = "# Minifold settings.\n# Change them on the admin page (/admin) or here, then restart Minifold to apply.\n\n";
 
 /// Admin-editable settings, stored in `settings.toml`. Every key is required.
@@ -40,25 +42,6 @@ pub enum ThemeMode {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HwAccel {
-    Off,
-    Nvenc,
-    Qsv,
-    Vaapi,
-}
-
-impl HwAccel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "No hardware acceleration",
-            Self::Nvenc => "NVIDIA NVENC",
-            Self::Qsv => "Intel Quick Sync",
-            Self::Vaapi => "VA-API (Intel/AMD)",
-        }
-    }
-}
 
 #[derive(Debug, Serialize)]
 pub struct InvalidSetting {

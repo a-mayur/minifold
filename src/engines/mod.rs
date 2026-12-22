@@ -11,7 +11,7 @@ mod video;
 mod vips;
 mod webp;
 
-pub use video::{Hw, detect_hw};
+pub use video::{Hw, HwAccel, detect_hw};
 
 use std::fs::File;
 use std::io::Read;
@@ -164,6 +164,11 @@ fn keep_original(input: &Path, output: &Path, size: u64, reason: String) -> Resu
     Ok(Outcome { output_size: size, no_gain: true, rename: Rename::Keep, note: reason })
 }
 
+/// Whether the file has a format-specific engine. Anything else is compressed into a `.zst` file.
+pub fn has_engine(path: &Path) -> Result<bool, AppError> {
+    Ok(detect(path)? != Kind::Generic)
+}
+
 /// Whether `Options::fast` changes anything for this file (videos, PDFs, HEIC and AVIF).
 pub fn supports_fast(path: &Path) -> bool {
     matches!(detect(path), Ok(Kind::Video(_) | Kind::Pdf | Kind::Heic | Kind::Avif))
@@ -230,6 +235,8 @@ mod tests {
         assert_eq!(detect(&ico).unwrap(), Kind::OtherImage("image/vnd.microsoft.icon"));
         assert!(supports_fast(&pdf));
         assert!(!supports_fast(&gif));
+        assert!(has_engine(&pdf).unwrap() && has_engine(&gif).unwrap());
+        assert!(!has_engine(&text).unwrap());
     }
 
     #[test]

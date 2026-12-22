@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.1
+
+### Added
+
+- **Library target.** The compression engines can be used from other Rust programs, such as Drivik: `minifold = { git = "https://github.com/a-mayur/minifold", tag = "v0.3.1" }`. The library exposes `engines` (`process`, `has_engine`, `check_tools`, `detect_hw`, `Options`, `Control`, `Outcome`, `Hw`, `HwAccel`), `error`, `level` and `storage`.
+
+### Changed
+
+- `HwAccel` moved from the server's settings into `engines`. The `minifold` server behaves exactly as before.
+
 ## v0.3.0
 
 ### Added

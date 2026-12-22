@@ -7,18 +7,39 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::image::metadata_note;
 use super::{Control, Encoded, Options, engine_error, run};
 use crate::error::{AppError, ErrorCode};
 use crate::level::Level;
-use crate::settings::HwAccel;
 use crate::storage::remove_if_exists;
 
 /// shortcut: one fixed limit for every video, make it a setting if long 4K files need more.
 const VIDEO_TIMEOUT_SECS: &str = "21600";
 const REQUIRED_ENCODERS: [&str; 5] = ["libx264", "libx265", "libvpx-vp9", "aac", "libopus"];
+
+/// A hardware video encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HwAccel {
+    Off,
+    Nvenc,
+    Qsv,
+    Vaapi,
+}
+
+impl HwAccel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "No hardware acceleration",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Qsv => "Intel Quick Sync",
+            Self::Vaapi => "VA-API (Intel/AMD)",
+        }
+    }
+}
 
 /// Hardware acceleration as resolved at startup from the setting and what was detected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

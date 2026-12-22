@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.2
+
+### Security
+
+- `serde_json` updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659). Before this, a crafted video could crash the server.
+
+v0.3.1 was tagged but not released, so this release also contains its changes.
+
 ## v0.3.1
 
 ### Added

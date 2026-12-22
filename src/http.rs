@@ -21,7 +21,7 @@ use crate::auth;
 use crate::error::{AppError, ErrorCode, human_bytes};
 use crate::jobs::JobState;
 use crate::level::Level;
-use crate::storage::remove_if_exists;
+use crate::storage::{FREE_SPACE_FACTOR, remove_if_exists};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const ADMIN_HTML: &str = include_str!("../web/admin.html");
@@ -70,6 +70,7 @@ pub fn router(app: AppState) -> Router {
         .nest("/api/admin", admin_api)
         .nest("/api", user_api)
         .fallback(|| async { AppError::new(ErrorCode::NotFound, "Not found.") })
+        .layer(middleware::from_fn(same_site_only))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -86,6 +87,16 @@ fn static_bytes(body: &'static [u8], content_type: &'static str) -> Response {
 
 fn static_file(body: &'static str, content_type: &'static str) -> Response {
     ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+/// Refuses changes a browser sends on behalf of another site (CSRF). With sign-in off there is
+/// no cookie to stop a form on any web page from posting here. API clients send no such header.
+async fn same_site_only(req: Request, next: Next) -> Response {
+    let cross = req.headers().get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none");
+    if cross && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+        return AppError::new(ErrorCode::Forbidden, "Requests from other websites aren't allowed.").into_response();
+    }
+    next.run(req).await
 }
 
 /// The browser may only load resources from this server: nothing reaches third parties.
@@ -109,19 +120,21 @@ struct LoginBody {
 }
 
 async fn user_login(State(app): State<AppState>, body: Bytes) -> Result<Response, AppError> {
-    login(&body, app.config.auth_token.as_deref(), auth::USER_COOKIE, "That access token is wrong.")
+    login(&body, app.config.auth_token.as_deref(), auth::USER_COOKIE, "That access token is wrong.").await
 }
 
 async fn admin_login(State(app): State<AppState>, body: Bytes) -> Result<Response, AppError> {
-    login(&body, app.config.admin_token.as_deref(), auth::ADMIN_COOKIE, "That admin token is wrong.")
+    login(&body, app.config.admin_token.as_deref(), auth::ADMIN_COOKIE, "That admin token is wrong.").await
 }
 
 /// `expected` is `None` when sign-in is off: then there is nothing to check.
-fn login(body: &[u8], expected: Option<&str>, cookie: &str, wrong: &str) -> Result<Response, AppError> {
+async fn login(body: &[u8], expected: Option<&str>, cookie: &str, wrong: &str) -> Result<Response, AppError> {
     let Some(expected) = expected else { return Ok(StatusCode::NO_CONTENT.into_response()) };
     let body: LoginBody = serde_json::from_slice(body)
         .map_err(|_| AppError::new(ErrorCode::InvalidRequest, "Expected JSON like {\"token\": \"...\"}."))?;
     if !auth::tokens_match(body.token.as_bytes(), expected.as_bytes()) {
+        // Tokens may be short; slow down guessing (parallel requests still get through faster).
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         return Err(AppError::new(ErrorCode::Unauthorized, wrong));
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
@@ -177,10 +190,11 @@ async fn create_job(
     };
 
     let max = app.settings.max_upload_bytes();
-    if let Some(len) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        && len > max
-    {
-        return Err(too_large(Some(len), max));
+    if let Some(len) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()) {
+        if len > max {
+            return Err(too_large(Some(len), max));
+        }
+        check_free_space(&app, len)?;
     }
 
     let id = Uuid::new_v4();
@@ -290,6 +304,20 @@ async fn discard(path: &FsPath) {
     }
 }
 
+/// The data folder is often shared with other apps (Unraid's cache pool): don't fill it.
+/// shortcut: checked when each upload starts, so uploads running at the same time aren't reserved; add a reservation counter if many people upload at once.
+fn check_free_space(app: &AppState, len: u64) -> Result<(), AppError> {
+    let free = app.storage.free_space().map_err(|e| AppError::io(&e))?;
+    let needed = (len as f64 * FREE_SPACE_FACTOR) as u64;
+    if free < needed {
+        return Err(AppError::new(
+            ErrorCode::DiskFull,
+            format!("The server doesn't have room for this file right now: {} free, {} needed.", human_bytes(free), human_bytes(needed)),
+        ));
+    }
+    Ok(())
+}
+
 fn too_large(size: Option<u64>, max: u64) -> AppError {
     let message = match size {
         Some(size) => format!("This file is {} and the limit on this server is {}.", human_bytes(size), human_bytes(max)),
@@ -336,6 +364,97 @@ fn content_disposition(name: &str) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    fn app(name: &str, token: Option<&str>, settings: crate::settings::Settings) -> Router {
+        let dir = std::env::temp_dir().join(format!("minifold-http-{}-{name}", std::process::id()));
+        let storage = crate::storage::Storage::prepare(&dir.join("data"), 1).unwrap();
+        let policy = crate::jobs::Policy {
+            delete_originals_after_job: true,
+            original_retention: std::time::Duration::from_secs(3600),
+            output_retention: std::time::Duration::from_secs(3600),
+        };
+        let jobs = crate::jobs::Jobs::new(1, storage.clone(), policy, true, crate::engines::Hw::Off);
+        router(std::sync::Arc::new(crate::App {
+            config: crate::config::Config {
+                auth_token: token.map(str::to_string),
+                admin_token: token.map(str::to_string),
+                data_dir: dir.join("data"),
+                config_dir: dir.join("config"),
+                bind: "127.0.0.1:0".parse().unwrap(),
+            },
+            saved_settings: std::sync::Mutex::new(settings.clone()),
+            settings,
+            storage,
+            jobs: std::sync::Arc::new(jobs),
+            hw_detected: vec![],
+            shutdown: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }))
+    }
+
+    async fn status(app: &Router, method: Method, uri: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn every_api_route_needs_the_token() {
+        let app = app("auth", Some("secret"), crate::settings::Settings::defaults());
+        let id = Uuid::new_v4();
+        for (method, uri) in [
+            (Method::GET, "/api/config".to_string()),
+            (Method::POST, "/api/jobs?name=a.txt&level=low".to_string()),
+            (Method::GET, format!("/api/jobs/{id}")),
+            (Method::DELETE, format!("/api/jobs/{id}")),
+            (Method::GET, format!("/api/jobs/{id}/download")),
+            (Method::GET, "/api/admin/settings".to_string()),
+            (Method::PUT, "/api/admin/settings".to_string()),
+            (Method::POST, "/api/admin/restart".to_string()),
+        ] {
+            assert_eq!(status(&app, method.clone(), &uri, &[]).await, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        let ok = status(&app, Method::GET, "/api/config", &[("authorization", "Bearer secret")]).await;
+        assert_eq!(ok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn uploads_larger_than_the_free_space_are_refused() {
+        let settings = crate::settings::Settings { max_upload_gb: 1024, ..crate::settings::Settings::defaults() };
+        let app = app("space", None, settings);
+        // 1000 GB is within the limit but far more than any test machine has free.
+        let len = (1000u64 << 30).to_string();
+        let got = status(&app, Method::POST, "/api/jobs?name=a.txt&level=low", &[("content-length", len.as_str())]).await;
+        assert_eq!(got, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_answered_slowly() {
+        let app = app("slow", Some("secret"), crate::settings::Settings::defaults());
+        let req = || {
+            Request::post("/api/login").body(Body::from(r#"{"token":"guess"}"#)).unwrap()
+        };
+        let start = std::time::Instant::now();
+        let res = app.clone().oneshot(req()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(900), "took {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn other_sites_cannot_send_changes_when_sign_in_is_off() {
+        let app = app("csrf", None, crate::settings::Settings::defaults());
+        let cross = [("sec-fetch-site", "cross-site")];
+        assert_eq!(status(&app, Method::POST, "/api/admin/restart", &cross).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&app, Method::POST, "/api/jobs?name=a.txt&level=low", &cross).await, StatusCode::FORBIDDEN);
+        // The page itself, API clients without the header, and plain page loads still work.
+        let gone = format!("/api/jobs/{}", Uuid::new_v4());
+        assert_eq!(status(&app, Method::DELETE, &gone, &[("sec-fetch-site", "same-origin")]).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(&app, Method::DELETE, &gone, &[]).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(&app, Method::GET, "/api/config", &cross).await, StatusCode::OK);
+    }
 
     #[test]
     fn strips_paths_from_file_names() {

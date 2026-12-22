@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.0
+
+### Security
+
+- **Other websites can't send changes.** A browser request on behalf of another site (`Sec-Fetch-Site: cross-site` or `same-site`) that isn't a plain page load is refused with the new `FORBIDDEN` (403) code. Before this, with sign-in off, any web page could restart Minifold or upload files to it. API clients (curl and the like) send no such header and are unaffected.
+- A wrong access or admin token is answered after one second, to slow down guessing short tokens.
+- GitHub Actions in CI are pinned to commit SHAs; Dependabot proposes updates as pull requests.
+
+### Fixed
+
+- With **delete originals after job** off, an original is no longer deleted while its file is still waiting in the queue or compressing (it used to fail with a file-not-found error).
+- **Abort now also stops** zstd (files without a specific engine), qpdf, ffprobe and vipsheader. Before this, aborting a large file on Extra could keep a worker busy for many minutes, and a file that made one of these programs hang blocked a worker until a restart.
+- **Motion photos and HDR photos are kept whole.** JPEGs with a motion video (Google, Samsung) or an Ultra HDR / multi-picture layer (`MPF`) are returned unchanged, metadata included. Before this, compressing them silently dropped the video or the HDR layer.
+- A dropped connection while waiting for a file no longer marks it as failed: the page keeps checking until the server answers. Before this, a short Wi-Fi drop lost track of the job, and its result could only be found again by reloading, which cleared the list.
+- Aborting no longer leaves partial files from the stopped program (such as a half-written TIFF) on disk until the hourly cleanup; they are deleted at once.
+- An upload is refused with `DISK_FULL` (507) when the server has less than 2.5× its size free, so Minifold doesn't fill a disk it shares with other apps. Uploads that start at the same moment are each checked on their own.
+
+### Known limits
+
+- JPEG, PNG (oxipng) and WebP compression run inside Minifold and still can't be interrupted. An aborted file of these types disappears at once, but its worker stays busy until that file finishes (usually seconds).
+
 ## v0.3.2
 
 ### Security

@@ -7,6 +7,7 @@ use serde::Serialize;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     Unauthorized,
+    Forbidden,
     InvalidRequest,
     MissingFilename,
     InvalidLevel,
@@ -32,6 +33,7 @@ impl ErrorCode {
     fn status(self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
             Self::InvalidRequest
             | Self::MissingFilename
             | Self::InvalidLevel

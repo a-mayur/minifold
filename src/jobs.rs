@@ -119,7 +119,9 @@ impl Jobs {
         let known: HashSet<Uuid> = {
             let mut map = self.lock();
             map.retain(|id, job| {
+                // A queued or running job still needs its original.
                 if !self.policy.delete_originals_after_job
+                    && job.finished_at.is_some()
                     && now.duration_since(job.uploaded_at) >= self.policy.original_retention
                 {
                     originals.push(*id);
@@ -277,6 +279,24 @@ mod tests {
         assert_eq!(jobs.sweep(), 1);
         assert!(!storage.upload_path(id).exists());
         assert!(storage.output_path(id).exists(), "output has its own, longer retention");
+    }
+
+    #[tokio::test]
+    async fn kept_originals_are_not_deleted_while_queued() {
+        let policy = Policy {
+            delete_originals_after_job: false,
+            original_retention: Duration::from_millis(50),
+            output_retention: Duration::from_secs(3600),
+        };
+        let (jobs, storage) = setup("queued", policy);
+        let _busy = Arc::clone(&jobs.slots).try_acquire_owned().unwrap(); // the only worker is taken
+        let id = Uuid::new_v4();
+        std::fs::write(storage.upload_path(id), "line\n".repeat(5000)).unwrap();
+        jobs.submit(id, "a.log".into(), Level::Low, false, 25_000);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        jobs.sweep();
+        assert!(matches!(jobs.get(id).unwrap().state, JobState::Queued));
+        assert!(storage.upload_path(id).exists(), "the queued job still needs its original");
     }
 
     #[tokio::test]

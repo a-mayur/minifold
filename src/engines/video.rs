@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -249,12 +249,10 @@ struct Probe {
     video_languages: Vec<Option<String>>,
 }
 
-fn probe(input: &Path) -> Result<Probe, AppError> {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(input)
-        .output()
-        .map_err(|e| engine_error("ffprobe", &e))?;
+fn probe(input: &Path, cancel: &AtomicBool) -> Result<Probe, AppError> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(input);
+    let out = run::output(&mut cmd, cancel).map_err(|e| engine_error("ffprobe", &e))?;
     if !out.status.success() {
         tracing::warn!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         return Err(super::image::corrupt("video"));
@@ -300,7 +298,7 @@ pub fn compress(
             ),
         ));
     }
-    let p = probe(input)?;
+    let p = probe(input, &ctl.cancel)?;
     let codec = choose_codec(container, &p.video_codec, p.hdr);
     let ten_bit = codec == Codec::Hevc && (p.ten_bit || p.hdr);
     // VP9 hardware encoding is rare, so WebM always encodes on the CPU.
@@ -350,7 +348,7 @@ pub fn compress(
             _ => e,
         });
     }
-    if let Err(e) = check_duration(&tmp, p.duration) {
+    if let Err(e) = check_duration(&tmp, p.duration, &ctl.cancel) {
         remove(&tmp)?;
         return Err(e);
     }
@@ -475,9 +473,9 @@ fn run_ffmpeg(args: &[String], duration: Option<f64>, ctl: &Control) -> Result<(
 }
 
 /// FFmpeg keeps going past broken frames, so a damaged file can silently come out shorter.
-fn check_duration(output: &Path, expected: Option<f64>) -> Result<(), AppError> {
+fn check_duration(output: &Path, expected: Option<f64>, cancel: &AtomicBool) -> Result<(), AppError> {
     let Some(expected) = expected else { return Ok(()) };
-    let got = probe(output)?.duration.unwrap_or(0.0);
+    let got = probe(output, cancel)?.duration.unwrap_or(0.0);
     if got < expected * 0.98 - 0.5 {
         tracing::warn!(expected, got, "video came out shorter than the original");
         return Err(AppError::new(
@@ -509,6 +507,19 @@ pub fn is_webm_doc(head: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abort_stops_ffprobe() {
+        let clip = std::env::temp_dir().join(format!("minifold-test-{}-probe.mp4", std::process::id()));
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5", "-t", "1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(probe(&clip, &AtomicBool::new(false)).is_ok());
+        assert!(probe(&clip, &AtomicBool::new(true)).is_err());
+    }
 
     #[test]
     fn tells_webm_from_matroska() {

@@ -42,7 +42,7 @@ fn ghostscript_preset(level: Level) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn compress(input: &Path, output: &Path, opts: Options, cancel: &AtomicBool) -> Result<Encoded, AppError> {
-    let doc = Inspection::of(input)?;
+    let doc = Inspection::of(input, cancel)?;
     if doc.signed {
         return Ok(Encoded::Unchanged {
             reason: "Kept unchanged: this PDF is digitally signed, and any change would invalidate the signature.".into(),
@@ -50,7 +50,7 @@ pub fn compress(input: &Path, output: &Path, opts: Options, cancel: &AtomicBool)
     }
     let meta = metadata_note(opts.strip_metadata);
     let lossless = output.with_extension("qpdf.pdf");
-    optimize(input, &lossless, opts.strip_metadata)?;
+    optimize(input, &lossless, opts.strip_metadata, cancel)?;
 
     let Some((preset, dpi)) = ghostscript_preset(opts.level) else {
         return finish(&lossless, output, format!("qpdf, lossless{meta}"));
@@ -84,11 +84,11 @@ pub fn compress(input: &Path, output: &Path, opts: Options, cancel: &AtomicBool)
 fn shrink(input: &Path, output: &Path, preset: &str, strip: bool, cancel: &AtomicBool) -> Result<std::path::PathBuf, AppError> {
     let gs_out = output.with_extension("gs.pdf");
     let result = ghostscript(input, &gs_out, preset, cancel).and_then(|()| {
-        if page_count(input)? != page_count(&gs_out)? {
+        if page_count(input, cancel)? != page_count(&gs_out, cancel)? {
             return Err(AppError::new(ErrorCode::EngineFailed, "Ghostscript lost pages from this PDF. Try the Low level."));
         }
         let optimized = output.with_extension("gs.qpdf.pdf");
-        optimize(&gs_out, &optimized, strip)?;
+        optimize(&gs_out, &optimized, strip, cancel)?;
         Ok(optimized)
     });
     remove(&gs_out)?;
@@ -122,7 +122,7 @@ fn ghostscript(input: &Path, output: &Path, preset: &str, cancel: &AtomicBool) -
 
 /// Lossless: object streams, recompressed streams, unused objects dropped. With `strip`, the
 /// document info (author, creator, dates) and the catalog's XMP metadata are removed too.
-fn optimize(input: &Path, output: &Path, strip: bool) -> Result<(), AppError> {
+fn optimize(input: &Path, output: &Path, strip: bool, cancel: &AtomicBool) -> Result<(), AppError> {
     let patch = output.with_extension("patch.json");
     let mut args: Vec<&OsStr> = ["--object-streams=generate", "--compress-streams=y", "--recompress-flate", "--compression-level=9"]
         .iter()
@@ -130,7 +130,7 @@ fn optimize(input: &Path, output: &Path, strip: bool) -> Result<(), AppError> {
         .collect();
     let update;
     if strip {
-        let (header, mut trailer, root_key, mut catalog) = trailer_and_root(input)?;
+        let (header, mut trailer, root_key, mut catalog) = trailer_and_root(input, cancel)?;
         trailer.as_object_mut().map(|t| t.remove("/Info"));
         catalog.as_object_mut().map(|c| c.remove("/Metadata"));
         let body = json!({ "qpdf": [header, { "trailer": { "value": trailer }, root_key: { "value": catalog } }] });
@@ -138,7 +138,7 @@ fn optimize(input: &Path, output: &Path, strip: bool) -> Result<(), AppError> {
         update = format!("--update-from-json={}", patch.display());
         args.push(OsStr::new(&update));
     }
-    let result = qpdf(args.into_iter().chain([input.as_os_str(), output.as_os_str()]));
+    let result = qpdf(args.into_iter().chain([input.as_os_str(), output.as_os_str()]), cancel);
     remove(&patch)?;
     result.map(|_| ())
 }
@@ -151,11 +151,11 @@ struct Inspection {
 }
 
 impl Inspection {
-    fn of(input: &Path) -> Result<Self, AppError> {
-        let out = qpdf(["--json=2", "--json-key=encrypt", "--json-key=acroform"].map(OsStr::new).into_iter().chain([input.as_os_str()]))?;
+    fn of(input: &Path, cancel: &AtomicBool) -> Result<Self, AppError> {
+        let out = qpdf(["--json=2", "--json-key=encrypt", "--json-key=acroform"].map(OsStr::new).into_iter().chain([input.as_os_str()]), cancel)?;
         let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| engine_error("qpdf", &e))?;
         let fields = json["acroform"]["fields"].as_array().cloned().unwrap_or_default();
-        let (_, _, _, catalog) = trailer_and_root(input)?;
+        let (_, _, _, catalog) = trailer_and_root(input, cancel)?;
         Ok(Self {
             signed: fields.iter().any(|f| f["fieldtype"] == "/Sig" && !f["value"].is_null()),
             form: !fields.is_empty(),
@@ -178,10 +178,10 @@ impl Inspection {
 }
 
 /// The JSON header, the trailer and the catalog (document root), as qpdf's JSON v2 shows them.
-fn trailer_and_root(input: &Path) -> Result<(Value, Value, String, Value), AppError> {
+fn trailer_and_root(input: &Path, cancel: &AtomicBool) -> Result<(Value, Value, String, Value), AppError> {
     let object = |name: &str| -> Result<Vec<Value>, AppError> {
         let selector = format!("--json-object={name}");
-        let out = qpdf(["--json=2", "--json-key=qpdf", &selector].map(OsStr::new).into_iter().chain([input.as_os_str()]))?;
+        let out = qpdf(["--json=2", "--json-key=qpdf", &selector].map(OsStr::new).into_iter().chain([input.as_os_str()]), cancel)?;
         let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| engine_error("qpdf", &e))?;
         json["qpdf"].as_array().cloned().filter(|a| a.len() == 2).ok_or_else(|| engine_error("qpdf", &"unexpected JSON"))
     };
@@ -200,14 +200,14 @@ fn trailer_and_root(input: &Path) -> Result<(Value, Value, String, Value), AppEr
     Ok((header, trailer, root_key, catalog))
 }
 
-fn page_count(path: &Path) -> Result<u64, AppError> {
-    let out = qpdf([OsStr::new("--show-npages"), path.as_os_str()])?;
+fn page_count(path: &Path, cancel: &AtomicBool) -> Result<u64, AppError> {
+    let out = qpdf([OsStr::new("--show-npages"), path.as_os_str()], cancel)?;
     String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| corrupt())
 }
 
 /// Runs qpdf. Exit 3 means "succeeded with warnings" (e.g. a repaired file) and is fine.
-fn qpdf<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Result<Output, AppError> {
-    let out = Command::new("qpdf").args(args).output().map_err(|e| engine_error("qpdf", &e))?;
+fn qpdf<'a>(args: impl IntoIterator<Item = &'a OsStr>, cancel: &AtomicBool) -> Result<Output, AppError> {
+    let out = run::output(Command::new("qpdf").args(args), cancel).map_err(|e| engine_error("qpdf", &e))?;
     if matches!(out.status.code(), Some(0 | 3)) {
         return Ok(out);
     }
@@ -246,6 +246,13 @@ mod tests {
 4 0 obj << /Author (SECRET AUTHOR) >> endobj\n\
 trailer << /Root 1 0 R /Info 4 0 R /Size 5 >>\n%%EOF\n";
 
+    #[test]
+    fn abort_stops_qpdf() {
+        let input = crate::engines::tests::temp_file("doc-abort.pdf", PDF);
+        let opts = Options { level: Level::Low, strip_metadata: true, fast: false };
+        assert!(compress(&input, &input.with_extension("out"), opts, &AtomicBool::new(true)).is_err());
+    }
+
     fn run(level: Level, strip: bool) -> (Encoded, Vec<u8>) {
         run_with(Options { level, strip_metadata: strip, fast: false })
     }
@@ -264,7 +271,7 @@ trailer << /Root 1 0 R /Info 4 0 R /Size 5 >>\n%%EOF\n";
         assert!(!out.windows(13).any(|w| w == b"SECRET AUTHOR"));
         let dir = std::env::temp_dir().join(format!("minifold-pdf-check-{}.pdf", std::process::id()));
         std::fs::write(&dir, &out).unwrap();
-        assert_eq!(page_count(&dir).unwrap(), 1);
+        assert_eq!(page_count(&dir, &AtomicBool::new(false)).unwrap(), 1);
     }
 
     #[test]

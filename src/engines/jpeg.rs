@@ -26,6 +26,12 @@ fn quality(level: Level) -> f32 {
 
 pub fn compress(input: &Path, output: &Path, opts: Options) -> Result<Encoded, AppError> {
     let data = image::read(input)?;
+    if has_extra_part(&data) {
+        return Ok(Encoded::Unchanged {
+            reason: "Kept unchanged, metadata included: this photo contains a motion video or HDR layer that compressing would remove."
+                .into(),
+        });
+    }
 
     // mozjpeg reports libjpeg errors by unwinding.
     let reencoded = catch_unwind(AssertUnwindSafe(|| reencode(&data, opts))).map_err(|payload| {
@@ -49,6 +55,16 @@ pub fn compress(input: &Path, output: &Path, opts: Options) -> Result<Encoded, A
         });
     }
     image::write_smallest(output, candidates)
+}
+
+/// Motion photos (Google, Samsung) carry a video and Ultra HDR / multi-picture photos a second
+/// image, stored after the main image's end. Both re-encoding and stripping would drop them.
+fn has_extra_part(data: &[u8]) -> bool {
+    // An APP2 "MPF" segment indexes the extra images; FF E2 can't occur in entropy-coded data.
+    let mpf = data.windows(8).any(|w| w[..2] == [0xFF, 0xE2] && &w[4..] == b"MPF\0");
+    // XMP flags (GCamera:MotionPhoto, Camera:MotionPhoto, GCamera:MicroVideo) and Samsung's MotionPhoto_Data trailer.
+    let motion = [&b"MotionPhoto"[..], b"MicroVideo"].iter().any(|t| data.windows(t.len()).any(|w| w == *t));
+    mpf || motion
 }
 
 /// Re-encoding could invert the colors, so at most the metadata is removed.
@@ -286,6 +302,40 @@ mod tests {
         s.write_marker(Marker::APP(2), &[ICC, b"\x01\x01fake-profile"].concat());
         s.write_scanlines(&px).unwrap();
         s.finish().unwrap()
+    }
+
+    /// `sample_jpeg` with an extra marker segment after SOI and `trailer` after the image's end.
+    fn with_extra(segment: &[u8], trailer: &[u8]) -> Vec<u8> {
+        let jpeg = sample_jpeg();
+        [&jpeg[..2], segment, &jpeg[2..], trailer].concat()
+    }
+
+    fn app(n: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0xFF, 0xE0 + n][..], &((payload.len() + 2) as u16).to_be_bytes(), payload].concat()
+    }
+
+    #[test]
+    fn motion_and_hdr_photos_are_kept_whole() {
+        let xmp = app(1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta GCamera:MotionPhoto=\"1\"/>");
+        let mpf = app(2, b"MPF\0II*\0 fake index");
+        for (name, data) in [
+            ("motion.jpg", with_extra(&xmp, b"\0\0\0\x18ftypmp42 the clip")),
+            ("ultrahdr.jpg", with_extra(&mpf, &sample_jpeg())),
+        ] {
+            let input = crate::engines::tests::temp_file(name, &data);
+            for strip in [true, false] {
+                match compress(&input, &input.with_extension("out"), opts(strip)).unwrap() {
+                    Encoded::Unchanged { reason } => assert!(reason.contains("motion video or HDR"), "{name}: {reason}"),
+                    other => panic!("{name} must stay whole: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_photos_with_padding_are_still_compressed() {
+        let input = crate::engines::tests::temp_file("padded.jpg", &with_extra(b"", &[0u8; 64]));
+        assert!(matches!(compress(&input, &input.with_extension("out"), opts(true)).unwrap(), Encoded::Written { .. }));
     }
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {

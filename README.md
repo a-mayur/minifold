@@ -22,7 +22,7 @@ A lightweight self-hosted file compressor. Drag and drop files, pick a level, do
 
 ## Run with Docker
 
-Images for amd64 and arm64 are published to GitHub Container Registry by CI for every release: `ghcr.io/a-mayur/minifold:latest`, or a version such as `:0.3.0` / `:0.3`. To build it yourself instead:
+Images for amd64 and arm64 are published to GitHub Container Registry by CI for every release: `ghcr.io/a-mayur/minifold:latest`, or a version such as `:0.4.0` / `:0.4`. To build it yourself instead:
 
 ```bash
 echo "MINIFOLD_AUTH_TOKEN=$(openssl rand -hex 24)" > .env
@@ -77,7 +77,7 @@ Edit them on the admin page or in `/config/settings.toml`, then restart. The fil
 | `max_upload_gb` | `2` | 1–1024 | Largest file per upload |
 | `workers` | `2` | 1–64 | Files compressed at the same time; others wait in the queue |
 | `delete_originals_after_job` | `true` | | Delete the upload as soon as its job finishes or fails |
-| `original_retention_minutes` | `60` | 1–10080 | Used when the above is `false` |
+| `original_retention_minutes` | `60` | 1–10080 | Used when the above is `false`. Counted from the upload, but an original is never deleted while its file is still waiting or compressing |
 | `output_retention_minutes` | `60` | 1–10080 | How long a compressed file is kept after its job finished |
 | `delete_after_download` | `false` | | Delete a compressed file once it has been fully downloaded (an aborted download keeps it) |
 | `strip_metadata` | `true` | | Remove EXIF/GPS, XMP, comments and text chunks from images, author/XMP from PDFs, and location/dates/titles from videos. Image color profile and orientation, and track languages, are always kept |
@@ -120,6 +120,7 @@ The server refuses to start, with a clear message, if a token is missing or inva
 - HEIC/AVIF rotation is applied when decoding and the file is saved upright. Depth maps, HDR gain maps and thumbnails inside HEIC aren't carried over.
 - CMYK JPEGs are re-encoded only when they carry Adobe's color marker (almost all do). Otherwise only metadata is removed, because re-encoding could invert the colors.
 - Damaged files are rejected with `CORRUPT_INPUT` instead of being turned into a broken image.
+- Motion photos (Google, Samsung) and Ultra HDR / multi-picture JPEGs (an `MPF` segment) are returned unchanged, metadata included: their video or HDR layer sits after the main image, and any compression would remove it.
 - PDF: qpdf always runs (lossless: object streams, recompressed streams). From Medium, Ghostscript also shrinks images (`/printer`, `/ebook`, `/screen` presets) and the smaller result wins; the page count is checked afterwards. Bookmarks and links are kept.
 - PDFs with fillable forms, accessibility tags or password protection only get the lossless pass at every level, because Ghostscript would remove those (the note says which). Digitally signed PDFs are returned unchanged, since any change breaks the signature. PDFs that need a password to open are rejected (`PASSWORD_PROTECTED`). Ghostscript runs for at most an hour per file (`TIMEOUT`).
 - With metadata kept, a PDF that went through Ghostscript keeps its author, title and XMP, but gets a new producer and dates.
@@ -169,6 +170,7 @@ Errors are JSON: `{"code": "FILE_TOO_LARGE", "message": "This file is 2.8 GB and
 | Code | HTTP | When |
 |---|---|---|
 | `UNAUTHORIZED` | 401 | Missing or wrong token |
+| `FORBIDDEN` | 403 | A browser sent a change on behalf of another website (`Sec-Fetch-Site: cross-site` or `same-site`) |
 | `INVALID_REQUEST` | 400 | Malformed request body, or an unknown `method` |
 | `MISSING_FILENAME` | 400 | No file name, or an invalid one |
 | `INVALID_LEVEL` | 400 | Level isn't low/medium/high/extra |

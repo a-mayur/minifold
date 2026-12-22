@@ -107,9 +107,9 @@ pub fn check_vips() -> Result<(), String> {
 
 pub fn compress(input: &Path, output: &Path, opts: Options, target: Target, cancel: &AtomicBool) -> Result<Encoded, AppError> {
     let bad = || corrupt(target.name());
-    let width: u64 = header(input, "width", target)?.parse().map_err(|_| bad())?;
-    let height: u64 = header(input, "height", target)?.parse().map_err(|_| bad())?;
-    let pages: u32 = header(input, "n-pages", target)?.parse().map_err(|_| bad())?;
+    let width: u64 = header(input, "width", target, cancel)?.parse().map_err(|_| bad())?;
+    let height: u64 = header(input, "height", target, cancel)?.parse().map_err(|_| bad())?;
+    let pages: u32 = header(input, "n-pages", target, cancel)?.parse().map_err(|_| bad())?;
     image::check_pixels(width, height)?;
 
     if matches!(target, Target::Heic | Target::Avif) && pages > 1 {
@@ -167,12 +167,8 @@ pub fn compress(input: &Path, output: &Path, opts: Options, target: Target, canc
 }
 
 /// One header field via `vipsheader`; a file it can't read is reported as damaged.
-fn header(input: &Path, field: &str, target: Target) -> Result<String, AppError> {
-    let out = vips("vipsheader")
-        .args(["-f", field])
-        .arg(input)
-        .output()
-        .map_err(|e| engine_error("libvips", &e))?;
+fn header(input: &Path, field: &str, target: Target, cancel: &AtomicBool) -> Result<String, AppError> {
+    let out = run::output(vips("vipsheader").args(["-f", field]).arg(input), cancel).map_err(|e| engine_error("libvips", &e))?;
     if !out.status.success() {
         tracing::warn!("vipsheader failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         return Err(corrupt(target.name()));
@@ -196,6 +192,14 @@ pub fn is_avif_sequence(head: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abort_stops_vipsheader() {
+        let input = std::env::temp_dir().join(format!("minifold-test-{}-header.png", std::process::id()));
+        ::image::RgbImage::new(4, 4).save(&input).unwrap();
+        assert_eq!(header(&input, "width", Target::Tiff, &AtomicBool::new(false)).unwrap(), "4");
+        assert!(header(&input, "width", Target::Tiff, &AtomicBool::new(true)).is_err());
+    }
 
     #[test]
     fn classifies_libvips_errors() {

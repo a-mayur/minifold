@@ -1,6 +1,6 @@
 [package]
 name = "minifold"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Minifold - a lightweight self-hosted file compressor"
 license = "MIT"
@@ -32,3 +32,6 @@ panic = "unwind"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -110,7 +110,32 @@ pub fn check_tools() -> Result<(), String> {
 }
 
 /// Compresses `input` into `output`. Blocking: call from `spawn_blocking`.
+/// On failure (an abort included) nothing derived from the file is left next to `output`.
 pub fn process(input: &Path, output: &Path, opts: Options, hw: Hw, ctl: &Control) -> Result<Outcome, AppError> {
+    let result = encode_file(input, output, opts, hw, ctl);
+    if result.is_err() {
+        remove_partials(output);
+    }
+    result
+}
+
+/// Every temp file an engine derives from the output with `with_extension`. Keep in sync with the engines.
+const PARTIALS: [&str; 12] = [
+    "bmp.png", "gifsicle", "pngquant", "qpdf.pdf", "gs.pdf", "gs.qpdf.pdf", "patch.json", "ffmpeg",
+    "vips.heic", "vips.avif", "vips.tif", "vips.webp",
+];
+
+/// A stopped program returns before its engine can delete its temp file. Exact names only:
+/// a library caller's other files next to `output` are never touched.
+fn remove_partials(output: &Path) {
+    for ext in PARTIALS {
+        if let Err(e) = remove_if_exists(&output.with_extension(ext)) {
+            tracing::error!("cannot delete partial output: {e}");
+        }
+    }
+}
+
+fn encode_file(input: &Path, output: &Path, opts: Options, hw: Hw, ctl: &Control) -> Result<Outcome, AppError> {
     let input_size = std::fs::metadata(input).map_err(|e| AppError::io(&e))?.len();
     let (encoded, rename) = match detect(input)? {
         Kind::Jpeg => (jpeg::compress(input, output, opts)?, Rename::Keep),
@@ -140,7 +165,7 @@ pub fn process(input: &Path, output: &Path, opts: Options, hw: Hw, ctl: &Control
             };
             (video::compress(input, output, opts, container, hw, ctl)?, Rename::Keep)
         }
-        Kind::Generic => (generic::compress(input, output, opts.level)?, Rename::Append(generic::SUFFIX)),
+        Kind::Generic => (generic::compress(input, output, opts.level, &ctl.cancel)?, Rename::Append(generic::SUFFIX)),
     };
 
     let note = match encoded {
@@ -237,6 +262,38 @@ mod tests {
         assert!(!supports_fast(&gif));
         assert!(has_engine(&pdf).unwrap() && has_engine(&gif).unwrap());
         assert!(!has_engine(&text).unwrap());
+    }
+
+    #[test]
+    fn an_aborted_job_leaves_no_temp_files() {
+        let input = temp_file("abort-leftovers.txt", &b"line\n".repeat(10_000));
+        let output = input.with_extension("out");
+        // Stands in for the partial file an engine was writing when it was stopped (e.g. "<id>.vips.tif").
+        let partial = output.with_extension("vips.tif");
+        let unrelated = output.with_extension("out.bak");
+        std::fs::write(&unrelated, b"someone else's file").unwrap();
+        std::fs::write(&partial, b"half an image").unwrap();
+        let ctl = Control::default();
+        ctl.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(process(&input, &output, LOW, Hw::Off, &ctl).is_err());
+        assert!(!partial.exists(), "partial output deleted");
+        assert!(input.exists(), "the original is the caller's to delete");
+        assert!(unrelated.exists(), "only the engines' own temp names are deleted");
+    }
+
+    #[test]
+    fn every_engine_temp_file_is_listed_in_partials() {
+        let sources = [
+            include_str!("bmp.rs"), include_str!("gif.rs"), include_str!("pdf.rs"),
+            include_str!("png.rs"), include_str!("video.rs"), include_str!("vips.rs"),
+        ];
+        let needle = "output.with_extension(\"";
+        for src in sources {
+            for (at, _) in src.match_indices(needle) {
+                let ext = src[at + needle.len()..].split('"').next().unwrap();
+                assert!(PARTIALS.contains(&ext), "{ext:?} is missing from PARTIALS");
+            }
+        }
     }
 
     #[test]

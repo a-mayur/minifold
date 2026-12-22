@@ -226,9 +226,9 @@ async function poll(item) {
       if (item.status === 'failed') item.error = latest.error;
     } catch (err) {
       if (!current()) return;
-      fail(item, err.code === 'NETWORK_ERROR'
-        ? new ApiError(err.code, 'Lost contact with the server while waiting. Reload the page to check again.', 0)
-        : err);
+      // A dropped connection (phone Wi-Fi) is temporary: the job keeps running, so keep asking.
+      if (err.code === 'NETWORK_ERROR') continue;
+      fail(item, err);
     }
     render();
   }
